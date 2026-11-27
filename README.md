@@ -1,6 +1,6 @@
 # Maple Garden Skincare, Meditation & Wellbeing — Website
 
-Plain static HTML/CSS/JS site, plus one small Cloudflare Worker route for proxying the Google Reviews API call. No build step, no framework for the site itself.
+Plain static HTML/CSS/JS site, plus a small Cloudflare Worker for the contact form and the Google Reviews/Instagram proxies. No build step, no framework for the site itself.
 
 ## Structure
 
@@ -17,7 +17,7 @@ js/instagram.js              Instagram post carousel on the homepage (via /api/i
 images/favicon.png, apple-touch-icon.png, og-cover.jpg   Generated from images/raw/logo/logo.jpg via scripts/build-logo-assets.js
 images/logo/brand-icon.webp  Icon-only crop of the logo, used in the header
 robots.txt, sitemap.xml     SEO crawling files
-src/worker.js                Cloudflare Worker entry point — handles /api/google-reviews and /api/instagram, otherwise serves static assets
+src/worker.js                Cloudflare Worker entry point — handles /api/contact, /api/google-reviews and /api/instagram, otherwise serves static assets
 wrangler.jsonc                Worker config: entry point, compatibility date, static assets binding
 ```
 
@@ -27,7 +27,7 @@ Live on **Cloudflare Workers** (with static assets) at `https://maplegardenwellb
 
 This is **not** Cloudflare Pages, despite the project living under the "Workers & Pages" section of the dashboard — Pages-specific conventions (a `functions/` directory, auto-discovered routes) do not apply here. Routing and static-asset serving are both defined explicitly in `wrangler.jsonc`:
 
-- `main: src/worker.js` — every request first hits this Worker script. It handles `/api/google-reviews` and `/api/instagram` itself and calls `env.ASSETS.fetch(request)` for everything else.
+- `main: src/worker.js` — every request first hits this Worker script. It handles `/api/contact`, `/api/google-reviews` and `/api/instagram` itself and calls `env.ASSETS.fetch(request)` for everything else.
 - `assets.directory: "./"` — serves the repo root as static assets (this is why `.assetsignore` exists — see below).
 - `assets.not_found_handling: "404-page"` — serves `404.html` (with a real 404 status) for unmatched routes.
 
@@ -37,7 +37,21 @@ GitHub Pages was used for the initial build only, before the custom domain and C
 
 ## Before going live — action items
 
-1. **Contact form**: the form on `contact.html` submits in the background via `fetch()` (see the inline `<script>` right after the form) to a Google Apps Script Web App (`script.google.com/macros/s/.../exec`), bound to a Google Sheet ("Maple Garden — Contact Enquiries") owned by `maplegardenwellbeing@gmail.com`. On submit the script appends a row to the Sheet (Timestamp, Name, Email, Phone, Treatment, Message) and emails Andrea a copy via `MailApp.sendEmail`. The page then navigates itself (same-origin, no `fetch` involved) to `contact.html?sent=1`, which swaps the form for a thank-you message. The Sheet is the source of truth if an email notification ever fails to arrive — check it directly if an enquiry seems to have gone missing. A honeypot field (`_honey`) silently drops bot submissions without logging or emailing them. The `<form>`'s `action`/`method` attributes are kept only as a no-JS fallback (a real POST navigation to the exec URL, landing on Google's own Apps Script response page) — the normal path never navigates there, which avoids both Google's "created by a Google Apps Script user" banner and a sandboxed-iframe quirk where an automatic redirect out of that page can't reliably reach the top-level browser tab. The script itself lives in the Sheet's Extensions → Apps Script editor, not in this repo's build — `google-apps-script.gs` at the repo root is a manually-kept-in-sync copy for version history/reference only. To change the live behaviour: edit in the Apps Script editor (and update `google-apps-script.gs` to match), then **Deploy → Manage deployments → edit → New version** (saving alone does not update the live URL).
+1. **Contact form**: the form on `contact.html` submits in the background via `fetch()` (see the inline `<script>` right after the form) to `/api/contact` on this site's own Worker (`src/worker.js`). The Worker:
+   - drops the submission silently (while reporting success) if the hidden honeypot field `_honey` is filled in;
+   - verifies the **Cloudflare Turnstile** token from the widget in the form with Cloudflare's `siteverify` API, rejecting the submission if it fails;
+   - forwards the enquiry to a Google Apps Script Web App (`APPS_SCRIPT_URL` in `src/worker.js`) together with a shared secret. That script is bound to a Google Sheet ("Maple Garden — Contact Enquiries") owned by `maplegardenwellbeing@gmail.com`. It appends a row (Timestamp, Name, Email, Phone, Gender, Treatment, Message), emails Andrea a copy via `MailApp.sendEmail` and replies with the body `ok`.
+
+   The page only shows the thank-you message (`contact.html?sent=1`) once the Worker has received that `ok`. Otherwise it shows the error message, which points visitors to phone and email. The Sheet is the source of truth if an email notification ever fails to arrive.
+
+   **Why it's built this way**: the Apps Script `/exec` URL used to be the form's `action`, so spam bots harvested it and posted to it directly, bypassing the page and the honeypot entirely. The script now ignores any request without the shared secret, and only the Worker holds that secret, so every enquiry has to pass Turnstile first. The `/exec` URL is no longer in any served file, though bots that already have it can still reach it; they just get `forbidden`.
+
+   **Configuration** (none of it expires):
+   - **Turnstile widget**: Cloudflare dashboard → Turnstile, hostname `maplegardenwellbeing.co.uk`. Its *site key* is public and goes in `contact.html` (`data-sitekey`). Its *secret key* is the Worker secret `TURNSTILE_SECRET_KEY`.
+   - **Shared secret**: a random string (e.g. `openssl rand -hex 32`) stored in two places that must match: the Worker secret `CONTACT_FORM_SECRET`, and the Apps Script project's Script Properties (Project Settings → Script properties → `CONTACT_FORM_SECRET`).
+   - Add both Worker secrets with the **Encrypt** option (Settings → Variables and Secrets, Production and Preview), for the same reason as `BEHOLD_FEED_ID` below: plaintext variables are wiped on every deploy. If either is missing, `/api/contact` returns a 500 and visitors see the error message.
+
+   The script itself lives in the Sheet's Extensions → Apps Script editor, not in this repo's build. `google-apps-script.gs` at the repo root is a manually kept copy for version history and reference only (excluded from the served assets via `.assetsignore`). To change the live behaviour, edit in the Apps Script editor (and update `google-apps-script.gs` to match), then **Deploy → Manage deployments → edit the existing deployment → New version**. Saving alone does not update the live URL, and creating a *new* deployment gives a different URL that `APPS_SCRIPT_URL` would then need updating to.
 2. **Google Reviews widget**: the "What clients say on Google" section on `index.html` pulls live reviews via `js/google-reviews.js`, which calls `/api/google-reviews` — handled by the Worker (`src/worker.js`), which proxies the Google Places API (New) server-side so the API key never reaches the browser. Set `GOOGLE_PLACES_API_KEY` as a **secret** in the Cloudflare dashboard for this Worker (Settings → Variables and Secrets, for both Production and Preview), then trigger a redeploy for it to take effect. The key needs the Places API (New) enabled in Google Cloud; no HTTP referrer restriction is needed since the key is never client-side, but you can still restrict it to the Places API (New) specifically as defense in depth. The Place ID is set in both `js/google-reviews.js` and `src/worker.js` as `ChIJPUUzaPCve0gRNIxGLjYTn_4` (Maple Garden Skincare, Meditation & Wellbeing). Until the secret is set, the Worker returns a 500 for that route and the widget falls back to the three static testimonials already in the HTML. The Worker also caches the Places API response at Cloudflare's edge for 1 hour, so it isn't re-fetched on every page load. **Important**: an earlier version of this file had the key committed in plaintext — that key is permanently exposed in git history even though it's now removed from the working tree, so it must be revoked/regenerated in Google Cloud Console rather than reused (this was already done once; if the key is ever exposed again, rotate it again rather than reusing it).
 
 3. **Instagram feed**: the "Follow along on Instagram" section on `index.html` is a carousel of Andrea's recent posts (image, caption, date, link to the post), rendered by `js/instagram.js` from `/api/instagram` — handled by the Worker (`src/worker.js`), which proxies a **[Behold](https://behold.so) JSON feed** and caches it at the edge for 6 hours.

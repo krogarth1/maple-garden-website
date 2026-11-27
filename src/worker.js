@@ -1,5 +1,5 @@
 // Worker entry point for Workers Builds (git-connected deploy of this repo).
-// Handles /api/google-reviews and /api/instagram itself; everything else falls
+// Handles /api/contact, /api/google-reviews and /api/instagram itself; everything else falls
 // through to the static assets binding (the plain HTML/CSS/JS site).
 
 const PLACE_ID = "ChIJPUUzaPCve0gRNIxGLjYTn_4"; // Maple Garden Skincare, Meditation & Wellbeing
@@ -10,9 +10,23 @@ const CACHE_SECONDS = 3600; // reviews change rarely; avoids burning API quota p
 // from our traffic: the Worker fetches a few times a day regardless of visitors.
 const INSTAGRAM_CACHE_SECONDS = 21600; // 6 hours
 
+// Google Apps Script web app that appends contact enquiries to the Sheet and
+// emails Andrea (source: google-apps-script.gs). This URL used to sit in
+// contact.html, so spam bots have it and post to it directly. The script now
+// refuses anything without CONTACT_FORM_SECRET, which only this Worker holds,
+// so every enquiry has to come through /api/contact and pass Turnstile first.
+const APPS_SCRIPT_URL =
+  "https://script.google.com/macros/s/AKfycbxH6djVr_KEB7ImtuMimp7PTrhGvmfgdL4LAFiNVX00KxjeKawfoggqAPgr5vUrMr5m/exec";
+const CONTACT_FIELDS = ["Name", "Email", "Phone", "Gender", "Treatment", "Message"];
+const MAX_FIELD_LENGTH = 5000;
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
+
+    if (url.pathname === "/api/contact" && request.method === "POST") {
+      return handleContact(request, env);
+    }
 
     if (url.pathname === "/api/google-reviews" && request.method === "GET") {
       return handleGoogleReviews(request, env, ctx);
@@ -25,6 +39,86 @@ export default {
     return env.ASSETS.fetch(request);
   }
 };
+
+async function handleContact(request, env) {
+  // contact.html's script asks for JSON. A plain form POST (JavaScript off) is
+  // sent back to the contact page instead, which shows the thank-you or error.
+  const wantsJson = (request.headers.get("Accept") || "").includes("application/json");
+  const reply = (ok, status) =>
+    wantsJson
+      ? new Response(JSON.stringify({ ok }), {
+          status,
+          headers: { "Content-Type": "application/json", "Cache-Control": "no-store" }
+        })
+      : Response.redirect(new URL(ok ? "/contact?sent=1" : "/contact?error=1", request.url).toString(), 303);
+
+  let form;
+  try {
+    form = await request.formData();
+  } catch {
+    return reply(false, 400);
+  }
+
+  // Honeypot filled in: report success so the bot has no reason to retry.
+  if (form.get("_honey")) return reply(true, 200);
+
+  if (!env.TURNSTILE_SECRET_KEY || !env.CONTACT_FORM_SECRET) {
+    console.error("Contact form: TURNSTILE_SECRET_KEY or CONTACT_FORM_SECRET is not configured");
+    return reply(false, 500);
+  }
+
+  if (!(await verifyTurnstile(form.get("cf-turnstile-response"), request, env))) {
+    return reply(false, 403);
+  }
+
+  const fields = new URLSearchParams();
+  for (const name of CONTACT_FIELDS) {
+    fields.set(name, String(form.get(name) || "").trim().slice(0, MAX_FIELD_LENGTH));
+  }
+  if (!fields.get("Name") || !fields.get("Email") || !fields.get("Message")) {
+    return reply(false, 400);
+  }
+  fields.set("_secret", env.CONTACT_FORM_SECRET);
+
+  // Apps Script can't set HTTP status codes, so it answers with the body "ok"
+  // on success. Anything else (a wrong secret, a script error page) counts as
+  // a failure, so the visitor sees the error message instead of a false
+  // "thank you" for an enquiry that was never saved.
+  let saved = false;
+  try {
+    const res = await fetch(APPS_SCRIPT_URL, { method: "POST", body: fields });
+    saved = res.ok && (await res.text()).trim() === "ok";
+  } catch (err) {
+    console.error("Contact form: Apps Script request failed", err);
+  }
+  if (!saved) {
+    console.error("Contact form: Apps Script did not confirm the enquiry was saved");
+    return reply(false, 502);
+  }
+
+  return reply(true, 200);
+}
+
+async function verifyTurnstile(token, request, env) {
+  if (!token) return false;
+
+  const body = new URLSearchParams({ secret: env.TURNSTILE_SECRET_KEY, response: String(token) });
+  const ip = request.headers.get("CF-Connecting-IP");
+  if (ip) body.set("remoteip", ip);
+
+  try {
+    const res = await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", {
+      method: "POST",
+      body
+    });
+    const outcome = await res.json();
+    if (!outcome.success) console.warn("Contact form: Turnstile rejected", outcome["error-codes"]);
+    return outcome.success === true;
+  } catch (err) {
+    console.error("Contact form: Turnstile verification failed", err);
+    return false;
+  }
+}
 
 async function handleGoogleReviews(request, env, ctx) {
   const cache = caches.default;

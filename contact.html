@@ -165,9 +165,9 @@
             <h2 style="margin-bottom:0.3em;">Send a Message</h2>
             <p class="lede" style="margin-bottom:1.5em;">Tell us which treatment you&rsquo;re interested in and a few dates/times that suit you &mdash; we&rsquo;ll reply to confirm availability.</p>
 
-            <p id="form-error" class="form-note" style="color:#b3261e;" hidden>Sorry, something went wrong sending your message. Please try again, or contact us directly by phone or email.</p>
+            <p id="form-error" class="form-note" style="color:#b3261e;" role="alert" hidden>Sorry, something went wrong sending your message. Please try again, or contact us directly by phone or email.</p>
 
-            <form id="contact-form" action="https://script.google.com/macros/s/AKfycbxH6djVr_KEB7ImtuMimp7PTrhGvmfgdL4LAFiNVX00KxjeKawfoggqAPgr5vUrMr5m/exec" method="POST">
+            <form id="contact-form" action="/api/contact" method="POST">
               <input type="text" name="_honey" style="display:none" tabindex="-1" autocomplete="off">
 
               <div class="field">
@@ -219,38 +219,65 @@
                 <label for="message">Message</label>
                 <textarea id="message" name="Message" placeholder="Preferred dates/times, and anything else we should know..." required></textarea>
               </div>
+              <!-- Cloudflare Turnstile spam check. "interaction-only" keeps it invisible
+                   unless Cloudflare wants the visitor to tick a box. The site key
+                   is public by design; the matching secret is a Worker secret. -->
+              <div class="cf-turnstile" data-sitekey="0x4AAAAAAGVxjvbijdW64HBm" data-appearance="interaction-only" data-size="flexible" data-theme="light" style="margin-bottom:1em;"></div>
               <button type="submit" class="btn btn-primary" style="width:100%; justify-content:center;">Send Enquiry</button>
               <p class="form-note">A £20 non-refundable deposit is required to secure your booking. We&rsquo;ll be in touch to confirm your appointment and take payment.</p>
             </form>
           </div>
 
+          <script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>
           <script>
-            if (/(?:^|[?&])sent=1(?:&|$)/.test(location.search)) {
-              document.getElementById("form-wrap").hidden = true;
-              document.getElementById("form-success").hidden = false;
-            }
-
-            // Submit in the background instead of navigating to the Apps Script
-            // URL: a full-page POST there gets stuck inside Google's sandboxed
-            // response iframe (it can only escape to the top frame on a direct
-            // user click, not an automatic redirect) and shows Google's
-            // unverified-app banner. A fetch() means the visitor never leaves
-            // this page or sees that URL at all.
+            // Submits to the site's own Worker (/api/contact), which runs the
+            // Turnstile check and then passes the enquiry on to the Google Sheet.
+            // It's same-origin, so unlike the old direct post to Apps Script the
+            // page can see whether the enquiry was actually saved.
             (function () {
               var form = document.getElementById("contact-form");
               var errorEl = document.getElementById("form-error");
+              var genericError = errorEl.textContent;
+              var waitError = "Just a moment — we’re still checking you’re not a robot. Please try again in a few seconds.";
+
+              function showError(message) {
+                errorEl.textContent = message;
+                errorEl.hidden = false;
+              }
+
+              if (/(?:^|[?&])sent=1(?:&|$)/.test(location.search)) {
+                document.getElementById("form-wrap").hidden = true;
+                document.getElementById("form-success").hidden = false;
+              } else if (/(?:^|[?&])error=1(?:&|$)/.test(location.search)) {
+                showError(genericError);
+              }
+
               form.addEventListener("submit", function (event) {
                 event.preventDefault();
                 errorEl.hidden = true;
+                var data = new FormData(form);
+
+                // No token yet: either the check is still running, or the
+                // Turnstile script was blocked and will never load.
+                if (!data.get("cf-turnstile-response")) {
+                  showError(window.turnstile ? waitError : genericError);
+                  return;
+                }
+
                 var button = form.querySelector("button[type=submit]");
                 button.disabled = true;
-                fetch(form.action, { method: "POST", mode: "no-cors", body: new FormData(form) })
-                  .then(function () {
-                    location.href = "/contact?sent=1";
+                fetch(form.action, { method: "POST", headers: { Accept: "application/json" }, body: data })
+                  .then(function (res) {
+                    return res.json().then(function (body) {
+                      if (!res.ok || !body.ok) throw new Error("Enquiry not saved");
+                      location.href = "/contact?sent=1";
+                    });
                   })
                   .catch(function () {
-                    errorEl.hidden = false;
+                    showError(genericError);
                     button.disabled = false;
+                    // Turnstile tokens are single-use, so get a fresh one for the retry.
+                    if (window.turnstile) window.turnstile.reset();
                   });
               });
             })();
